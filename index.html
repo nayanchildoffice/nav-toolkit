@@ -3191,13 +3191,30 @@ let running = false, askQueue = [], askRow = null;
 
 /* ---------- the NAV service ---------- */
 class ApiError extends Error { constructor(kind, status) { super(kind); this.kind = kind; this.status = status; } }
+// On a hosted site, the data services are reached through the site's own address, so the browser never has to accept a
+// cross-site reply. Render rewrite rules forward /mfapi/* to api.mfapi.in, /sifapi/* to api.tigzig.com/mf/v1 and /upstox/* to
+// api.upstox.com/v3/historical-candle. Without a rule (or opened as a file) that service is asked directly, as before.
+const ROUTES = [['https://api.mfapi.in', '/mfapi'], ['https://api.tigzig.com/mf/v1', '/sifapi'], ['https://api.upstox.com/v3/historical-candle', '/upstox']];
+const HOSTED = /^https?:$/.test(location.protocol), routeOk = {};
 async function getJson(url, ms) {
+  const rt = HOSTED && ROUTES.find(([full]) => url.startsWith(full + '/'));
+  if (rt && routeOk[rt[1]] !== false) {
+    try { const j = await getJsonOnce(location.origin + rt[1] + url.slice(rt[0].length), ms, true); routeOk[rt[1]] = true; return j; }
+    catch (e) {
+      if (e && (e.kind === 'shape' || (e.kind === 'http' && e.status === 404)) && routeOk[rt[1]] !== true) routeOk[rt[1]] = false;   // no rewrite rule: the site sent its own page back
+      else if (e && e.kind !== 'network') throw e;                                                                              // a real answer from the service (busy, slow, error)
+    }
+  }
+  return getJsonOnce(url, ms);
+}
+async function getJsonOnce(url, ms, viaProxy) {
   const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 25000);
   try {
     let r;
     try { r = await fetch(url, { signal: ctl.signal }); } catch (e) { throw new ApiError(ctl.signal.aborted ? 'timeout' : 'network'); }
     if (r.status === 429) throw new ApiError('rate');
     if (!r.ok) throw new ApiError('http', r.status);
+    if (viaProxy && /text\/html/i.test(r.headers.get('content-type') || '')) throw new ApiError('shape');
     try { return await r.json(); } catch (e) { throw new ApiError('shape'); }
   } finally { clearTimeout(t); }
 }
@@ -3235,7 +3252,7 @@ function universe() {
     try {
       let raw = await idb.get('universe');
       if (!raw || Date.now() - raw.at > 12 * 3600e3) {
-        const list = await getJsonRetry(`${API}/mf/latest`, 60000);
+        const list = await getJsonRetry(`${API}/mf/latest`, 90000);
         if (!Array.isArray(list) || !list.length) throw new ApiError('shape');
         raw = { at: Date.now(), rows: list.map((r) => [String(r.schemeCode), String(r.schemeName), toIso(r.date) || '']) };
         idb.set('universe', raw);
@@ -3249,6 +3266,10 @@ function universe() {
   })();
   return U.loading;
 }
+// The full list is several MB and can be slow to arrive. Wait for it a few seconds at most; meanwhile the quick search is used
+// and the list keeps loading in the background for the rows after.
+const SOON_MS = 8000;
+const universeSoon = () => Promise.race([universe(), sleep(SOON_MS).then(() => U.items || null)]);
 // When the full list is not available, ask the service's own search for the most telling word.
 async function searchRemote(q) {
   const toks = Core.norm(q).tokens;
@@ -3324,7 +3345,7 @@ async function resolve(r) {
   // A name that sounds like a SIF is looked up among SIFs first.
   const sifName = SIF_WORDS.test(r.query);
   if (sifName) { const it = Core.autoPick(r.query, await sifSafe(r.query), settings.plan); if (it) return { code: it.c }; }
-  let items = await universe(), netDown = false;
+  let items = await universeSoon(), netDown = false;
   if (!items) { items = await searchRemote(r.query).catch(() => null); if (items === null) { netDown = true; items = []; } }
   const it = Core.autoPick(r.query, items, settings.plan);
   if (it) return { code: it.c };
@@ -3354,7 +3375,7 @@ async function processRow(r) {
 
 // Similar schemes for the chooser: the same name in the other plan first, then the nearest names. The failed scheme is left out.
 async function candidates(r) {
-  let items = await universe();
+  let items = await universeSoon();
   if (!items) items = await searchRemote(r.query).catch(() => []);
   const bad = r.failedCode, sifs = await sifSafe(r.query);
   return Core.rank(r.query, items.concat(sifs), settings.plan, false, 12).map((x) => x.it).filter((it) => it.c !== bad && it.active !== false).slice(0, 6);
@@ -3481,7 +3502,7 @@ const showSugs = debounceFn(async () => {
   const code = Core.normCode(q);
   if (code) { askSugs = [{ c: code, n: `Use ${isSif(code) ? 'SIF' : 'scheme'} ${code}`, sif: isSif(code) }]; }
   else {
-    let items = await universe();
+    let items = await universeSoon();
     if (!items) { $('askSugs').innerHTML = '<p class="sugs-msg">Searching…</p>'; items = await searchRemote(q).catch(() => []); }
     const mf = Core.rank(q, items, settings.plan, false, 6);
     // SIFs are asked for when the words suggest one, or when no mutual fund fits well.
